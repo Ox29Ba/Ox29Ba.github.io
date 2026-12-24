@@ -1,0 +1,87 @@
+name: tiles
+on:
+  schedule:
+    - cron: "20 2,5,8,11,14,17,20,23 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+  actions: write
+
+concurrency:
+  group: tiles
+  cancel-in-progress: false
+
+env:
+  DIR: ${{ secrets.DIR }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      skip: ${{ steps.check.outputs.current == 'true' && !inputs.force }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: test -n "$DIR"
+      - id: check
+        run: python tiles.py --check "https://${GITHUB_REPOSITORY_OWNER,,}.github.io/$DIR" | tee -a "$GITHUB_OUTPUT"
+      - if: steps.check.outputs.current != 'true' || inputs.force
+        run: |
+          python tiles.py --out public
+          mkdir site
+          mv public "site/$DIR"
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.check.outputs.current != 'true' || inputs.force
+        with:
+          path: site
+      - if: steps.check.outputs.current != 'true' || inputs.force
+        run: |
+          echo "${{ steps.check.outputs.cycle }}" > cycle.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add cycle.txt
+          git commit -q -m "cycle ${{ steps.check.outputs.cycle }}" || exit 0
+          git push -q
+  deploy:
+    needs: build
+    if: needs.build.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/deploy-pages@v4
+      - if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id'); do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
+          done
+  fresh:
+    needs: [build, deploy]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          mkdir online
+          curl -sf "https://${GITHUB_REPOSITORY_OWNER,,}.github.io/$DIR/index.json" -o online/index.json
+          python3 - <<'PY'
+          import json, datetime as dt, sys
+          c = json.load(open("online/index.json"))["cycle"]
+          age = (dt.datetime.now(dt.timezone.utc) - dt.datetime.strptime(c, "%Y%m%d%H").replace(tzinfo=dt.timezone.utc)).total_seconds() / 3600
+          print(f"cycle {c}, {age:.1f} h")
+          sys.exit(1 if age > 18 else 0)
+          PY
